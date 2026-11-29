@@ -281,7 +281,7 @@ function buildMoveTables() {
 // Breadth-first distances over pairs of coordinates, the classic Kociemba
 // pruning tables: phase 1 uses (slice, flip) and (slice, twist);
 // phase 2 uses (corner perm, middle edges) and (UD edges, middle edges).
-let PR_SF, PR_ST, PR_CS, PR_ES;
+let PR_SF, PR_ST, PR_CS, PR_ES, PR_TF;
 function buildPrun(ma, na, mb, nb, nMoves) {
   const size = na * nb;
   const dist = new Int8Array(size).fill(-1);
@@ -304,10 +304,20 @@ function buildPruningTables() {
   PR_ST = buildPrun(SL_M, 495, TW_M, 2187, 18);
   PR_CS = buildPrun(CP_M, 40320, EM_M, 24, 10);
   PR_ES = buildPrun(EU_M, 40320, EM_M, 24, 10);
+  // Third phase-1 bound: the joint distance to fix corner twist AND edge
+  // flip together, ignoring slice and permutation. Admissible, and it bites
+  // exactly where the two slice tables are loose (twist and flip both bad
+  // while the slice is already fine). BFS over 2187 x 2048 states.
+  if (USE_TF) PR_TF = buildPrun(TW_M, 2187, FL_M, 2048, 18);
 }
 function h1(tw, fl, sl) {
   const a = PR_SF[sl * 2048 + fl], b = PR_ST[sl * 2187 + tw];
-  return a > b ? a : b;
+  let h = a > b ? a : b;
+  if (USE_TF) {
+    const c = PR_TF[tw * 2048 + fl];
+    if (c > h) h = c;
+  }
+  return h;
 }
 function h2(cp, eu, em) {
   const a = PR_CS[cp * 24 + em], b = PR_ES[eu * 24 + em];
@@ -329,10 +339,11 @@ const P1_PER_DEPTH = envInt('MAKEFUN_P1_PER_DEPTH', 5000);
 const MAX_D = envInt('MAKEFUN_MAX_D', 12);
 const USE_INVERSE = (process.env.MAKEFUN_INVERSE ?? '1') !== '0';
 const USE_PERM = (process.env.MAKEFUN_PERM ?? '1') !== '0';
+const USE_TF = (process.env.MAKEFUN_TF ?? '1') !== '0'; // third phase-1 pruning table (default on)
 let nodes = 0; // nodes spent on the cube being solved
 let axisNodes = 0; // nodes spent on the current axis
 const DEBUG = process.env.MAKEFUN_DEBUG === '1';
-let p2Calls = 0, p2Solved = 0, p2Aborted = 0, p2Null = 0, p2AbortFlag = false;
+let p2Calls = 0, p2Solved = 0, p2Aborted = 0, p2Null = 0, p2AbortFlag = false, p2Skipped = 0;
 
 // Phase-2 IDA*: the shortest completion of the given G1 state, at most
 // maxDepth moves, or null. Iterative deepening from the heuristic.
@@ -466,10 +477,13 @@ function enumPhase1(tw, fl, sl, D, countCap, onSolution, startCube, nodeCap, see
 
 // Solve one cube on one axis: enumerate phase-1 prefixes by increasing depth,
 // take the shortest phase-2 completion of each, keep the best total.
+// Prefixes reaching a G1 state already tried on this axis are skipped:
+// a state has one set of completions, so re-trying it can only waste nodes.
 function solveAxis(cube, seedBase) {
   let bestLen = Infinity, bestMoves = null;
   const tw0 = twistOf(cube.co), fl0 = flipOf(cube.eo), sl0 = sliceOf(cube.ep);
   const lo = h1(tw0, fl0, sl0);
+  const seen = new Set(); // G1 states already tried on this axis
   for (let D = lo; D <= MAX_D; D++) {
     if (axisNodes >= NODES_PER_AXIS) break;
     const levelStart = axisNodes;
@@ -477,13 +491,17 @@ function solveAxis(cube, seedBase) {
       if (axisNodes >= NODES_PER_AXIS) return;
       const cap2 = (bestLen === Infinity ? 21 : bestLen - 1) - D;
       const cp = cpOf(state.cp), eu = epUOf(state.ep), em = epMOf(state.ep);
-      if (h2(cp, eu, em) > cap2) return;
+      const key = cp * 967680 + eu * 24 + em;
+      if (seen.has(key)) return;
+      seen.add(key);
+      if (h2(cp, eu, em) > cap2) { p2Skipped++; return; }
       const p2 = phase2Search(cp, eu, em, cap2);
       if (p2 === null) return;
       const total = D + p2.length;
       if (total < bestLen) {
         bestLen = total;
         bestMoves = path.concat(p2.map((k) => P2[k]));
+        if (DEBUG) console.error(`  improve D=${D} total=${total} nodes=${nodes} axisNodes=${axisNodes}`);
       }
     }, cube, levelStart + NODES_PER_DEPTH, seedBase + D * 7919);
     if (bestLen <= 15) break; // at or under par on these cubes: good enough
@@ -561,19 +579,45 @@ function makeRotation(rot) {
 // rotZ: R -> U (rotate about the F axis). rotX: F -> U (about the R axis).
 const ROT_Z = makeRotation((x, y, z) => [-y, x, z]);
 const ROT_X = makeRotation((x, y, z) => [x, z, -y]);
+// Extra whole-cube rotations: turning about the new up axis keeps the
+// phase-1 axis but relabels the side faces, so the same axis is searched
+// from a different labelling (a different random enumeration order).
+// rotY*: about the U axis; rotX2*: about the R axis; rotZ2*: about the F axis.
+function composeRot(a, b) { return (x, y, z) => b(...a(x, y, z)); }
+const ROT_Y90 = makeRotation((x, y, z) => [z, y, -x]);
+const ROT_Y180 = makeRotation((x, y, z) => [-x, y, -z]);
+const ROT_Y270 = makeRotation((x, y, z) => [-z, y, x]);
+const ROT_X90 = makeRotation((x, y, z) => [x, -z, y]);
+const ROT_X180 = makeRotation((x, y, z) => [x, -y, -z]);
+const ROT_X270 = makeRotation((x, y, z) => [x, z, -y]);
+// Frames: [axis U/D, axis R/L, axis F/B] x [0, 90, 180, 270 degrees about it].
+// The first three are the original axes; the rest add labellings.
+const FRAMES = [
+  { relabel: (s) => s, unmapMove: (m) => m },
+  ROT_Z, ROT_X,
+  ROT_Y90, ROT_Y180, ROT_Y270,
+  makeRotation(composeRot((x, y, z) => [-y, x, z], (x, y, z) => [x, -z, y])),
+  makeRotation(composeRot((x, y, z) => [-y, x, z], (x, y, z) => [x, -y, -z])),
+  makeRotation(composeRot((x, y, z) => [-y, x, z], (x, y, z) => [x, z, -y])),
+  makeRotation(composeRot((x, y, z) => [x, z, -y], (x, y, z) => [-y, x, z])),
+  makeRotation(composeRot((x, y, z) => [x, z, -y], (x, y, z) => [-x, -y, z])),
+  makeRotation(composeRot((x, y, z) => [x, z, -y], (x, y, z) => [y, -x, z])),
+];
+const N_VIEWS = envInt('MAKEFUN_VIEWS', 6); // frames used (x2 with inverse): 6 = original
 
 // ---------------------------------------------------------------- solve one cube
 function solveCube(facelets) {
   const cube = fromFacelets(facelets);
   if (cube === null) return null;
   nodes = 0;
-  p2Calls = 0; p2Solved = 0; p2Aborted = 0; p2Null = 0;
+  p2Calls = 0; p2Solved = 0; p2Aborted = 0; p2Null = 0; p2Skipped = 0;
   let best = null;
-  const rotViews = [
-    { cube, unmap: (m) => m },
-    { cube: fromFacelets(ROT_Z.relabel(facelets)), unmap: (m) => ROT_Z.unmapMove(m) },
-    { cube: fromFacelets(ROT_X.relabel(facelets)), unmap: (m) => ROT_X.unmapMove(m) },
-  ];
+  const nFrames = Math.max(1, Math.min(12, (N_VIEWS / 2) | 0));
+  const rotViews = [];
+  for (let i = 0; i < nFrames; i++) {
+    const fr = FRAMES[i];
+    rotViews.push({ cube: fromFacelets(fr.relabel(facelets)), unmap: (m) => fr.unmapMove(m) });
+  }
   // Six views: each axis, and the inverse cube on each axis (solving the
   // inverse and inverting the solution sometimes gives a shorter answer).
   const views = [];
@@ -583,17 +627,19 @@ function solveCube(facelets) {
     views.push({ cube: v.cube, unmap: v.unmap, invert: false, seed: 0x12345678 + i * 0x9E3779B9 });
     if (USE_INVERSE) views.push({ cube: invertCube(v.cube), unmap: v.unmap, invert: true, seed: 0x87654321 + i * 0x9E3779B9 });
   }
-  for (const view of views) {
+  for (let vi = 0; vi < views.length; vi++) {
+    const view = views[vi];
     if (nodes >= NODES_PER_CUBE) break;
     axisNodes = 0;
     const r = solveAxis(view.cube, view.seed);
     if (r !== null && (best === null || r.len < best.len)) {
       const seq = view.invert ? invertMoves(r.moves) : r.moves;
       best = { len: r.len, moves: seq.map(view.unmap) };
+      if (DEBUG) console.error(` view ${vi}${view.invert ? ' inv' : ''} best=${r.len} nodes=${nodes}`);
       if (best.len <= 15) break;
     }
   }
-  if (DEBUG) console.error(`cube nodes=${nodes} best=${best === null ? '-' : best.len} p2calls=${p2Calls} p2solved=${p2Solved} p2aborted=${p2Aborted} p2null=${p2Null}`);
+  if (DEBUG) console.error(`cube nodes=${nodes} best=${best === null ? '-' : best.len} p2calls=${p2Calls} p2solved=${p2Solved} p2aborted=${p2Aborted} p2null=${p2Null} p2skipped=${p2Skipped}`);
   return best;
 }
 
