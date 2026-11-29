@@ -4,6 +4,12 @@
 //   - searches all three phase-1 axes (U/D, R/L, F/B) and keeps the shortest,
 //   - for every phase-1 prefix it finds the shortest phase-2 completion,
 //   - keeps improving while the node budget lasts.
+// Round 1 (2026-11-29): twist x flip joint pruning table + G1-state dedup
+//   (practice 693,840 -> 707,897).
+// Round 2 (2026-11-29): shallow phase-1 levels visit children in order of
+//   increasing child h1 (ties: child h2, then move index), so the prefix
+//   sample comes from the most promising subtrees first
+//   (practice 707,897 -> 716,286; i002 19->18, i005 18->17, i003 18->19).
 // Deterministic: every search is bounded by fixed node counts, never the clock,
 // so two executions write the same bytes. No network, no files outside
 // /bot, /input, /output, /tmp. Node 22, plain JavaScript in a .ts file.
@@ -275,6 +281,45 @@ function buildMoveTables() {
       EM_M[c * 10 + k] = epMOf(e2);
     }
   }
+  if (USE_GUIDE) buildCoordTables18();
+}
+
+// 18-move coordinate tables (only built when USE_GUIDE): the corner
+// permutation, UD-edge permutation and middle-edge permutation after each
+// of the 18 moves, so phase-1 can track the G1 coordinates of a prefix and
+// the shallow-level guidance can read the child's h2 as a tie-break.
+let CP18, EU18, EM18;
+function buildCoordTables18() {
+  CP18 = new Uint16Array(40320 * 18);
+  for (let c = 0; c < 40320; c++) {
+    const cp = cpFromCode(c);
+    for (let m = 0; m < 18; m++) {
+      const c2 = cp.slice(), co = new Array(8).fill(0);
+      const ep = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], eo = new Array(12).fill(0);
+      applyMove(c2, co, ep, eo, m);
+      CP18[c * 18 + m] = cpOf(c2);
+    }
+  }
+  EU18 = new Uint16Array(40320 * 18);
+  for (let c = 0; c < 40320; c++) {
+    const ep = epUToEp(c);
+    for (let m = 0; m < 18; m++) {
+      const cp = [0, 1, 2, 3, 4, 5, 6, 7], co = new Array(8).fill(0);
+      const e2 = ep.slice(), eo = new Array(12).fill(0);
+      applyMove(cp, co, e2, eo, m);
+      EU18[c * 18 + m] = epUOf(e2);
+    }
+  }
+  EM18 = new Uint16Array(24 * 18);
+  for (let c = 0; c < 24; c++) {
+    const ep = epMToEp(c);
+    for (let m = 0; m < 18; m++) {
+      const cp = [0, 1, 2, 3, 4, 5, 6, 7], co = new Array(8).fill(0);
+      const e2 = ep.slice(), eo = new Array(12).fill(0);
+      applyMove(cp, co, e2, eo, m);
+      EM18[c * 18 + m] = epMOf(e2);
+    }
+  }
 }
 
 // ---------------------------------------------------------------- pruning tables
@@ -340,6 +385,8 @@ const MAX_D = envInt('MAKEFUN_MAX_D', 12);
 const USE_INVERSE = (process.env.MAKEFUN_INVERSE ?? '1') !== '0';
 const USE_PERM = (process.env.MAKEFUN_PERM ?? '1') !== '0';
 const USE_TF = (process.env.MAKEFUN_TF ?? '1') !== '0'; // third phase-1 pruning table (default on)
+const USE_GUIDE = (process.env.MAKEFUN_GUIDE ?? '1') !== '0'; // round 2: steer shallow phase-1 levels by child h1 (verified: 707,897 -> 716,286)
+const GUIDE_DEPTH = envInt('MAKEFUN_GUIDE_DEPTH', 4); // steer only the first levels: cheap (few nodes there), and it decides which subtrees the prefix sample comes from
 let nodes = 0; // nodes spent on the cube being solved
 let axisNodes = 0; // nodes spent on the current axis
 const DEBUG = process.env.MAKEFUN_DEBUG === '1';
@@ -437,7 +484,9 @@ function enumPhase1(tw, fl, sl, D, countCap, onSolution, startCube, nodeCap, see
   let found = 0;
   const path = new Array(D);
   // Stack of states per depth, so the DFS can undo moves by re-applying.
-  const stack = [{ tw, fl, sl }];
+  // With USE_GUIDE the stack also carries the G1 coordinates (cp, eu, em)
+  // of the prefix, which the shallow-level guidance reads.
+  const stack = [{ tw, fl, sl, cp: cpOf(startCube.cp), eu: epUOf(startCube.ep), em: epMOf(startCube.ep) }];
   function dfs(d, lastFace) {
     if (found >= countCap) return;
     if (nodes >= NODES_PER_CUBE || axisNodes >= NODES_PER_AXIS || axisNodes >= nodeCap) return;
@@ -456,16 +505,49 @@ function enumPhase1(tw, fl, sl, D, countCap, onSolution, startCube, nodeCap, see
       return;
     }
     const order = orders[d];
-    for (let oi = 0; oi < 18; oi++) {
-      const m = order[oi];
+    // Shallow-level guidance (round 2): on the first levels, visit the
+    // children in order of increasing h1 of the child state (ties: the
+    // child's h2, then move index). The closest-to-G1 subtrees are explored
+    // first, so the first prefixes the cap admits come from the most
+    // promising subtrees instead of from a random permutation. Only the
+    // first levels: few nodes live there, so the extra table lookups are
+    // cheap, and the order there decides which subtrees the whole sample
+    // comes from.
+    let moveList = order;
+    if (USE_GUIDE && d < GUIDE_DEPTH) {
+      const scored = [];
+      for (let oi = 0; oi < 18; oi++) {
+        const m = order[oi];
+        const face = (m / 3) | 0;
+        if (face === lastFace) continue;
+        const ncp = CP18[st.cp * 18 + m], neu = EU18[st.eu * 18 + m], nem = EM18[st.em * 18 + m];
+        scored.push([h1(TW_M[st.tw * 18 + m], FL_M[st.fl * 18 + m], SL_M[st.sl * 18 + m]),
+          h2(ncp, neu, nem), m]);
+      }
+      scored.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]) || (a[2] - b[2]));
+      moveList = scored.map((s) => s[2]);
+    }
+    for (let oi = 0; oi < moveList.length; oi++) {
+      const m = moveList[oi];
       const face = (m / 3) | 0;
       if (face === lastFace) continue;
       path[d] = m;
-      stack[d + 1] = {
-        tw: TW_M[st.tw * 18 + m],
-        fl: FL_M[st.fl * 18 + m],
-        sl: SL_M[st.sl * 18 + m],
-      };
+      if (USE_GUIDE) {
+        stack[d + 1] = {
+          tw: TW_M[st.tw * 18 + m],
+          fl: FL_M[st.fl * 18 + m],
+          sl: SL_M[st.sl * 18 + m],
+          cp: CP18[st.cp * 18 + m],
+          eu: EU18[st.eu * 18 + m],
+          em: EM18[st.em * 18 + m],
+        };
+      } else {
+        stack[d + 1] = {
+          tw: TW_M[st.tw * 18 + m],
+          fl: FL_M[st.fl * 18 + m],
+          sl: SL_M[st.sl * 18 + m],
+        };
+      }
       dfs(d + 1, face);
       if (found >= countCap) return;
       if (nodes >= NODES_PER_CUBE || axisNodes >= NODES_PER_AXIS || axisNodes >= nodeCap) return;
