@@ -10,6 +10,11 @@
 //   increasing child h1 (ties: child h2, then move index), so the prefix
 //   sample comes from the most promising subtrees first
 //   (practice 707,897 -> 716,286; i002 19->18, i005 18->17, i003 18->19).
+// Round 5 (2026-11-30): stratified prefix sampling — a per-subtree quota
+//   (depth 2, 20 prefixes) prunes a subtree once it has yielded its quota,
+//   so the enumeration spreads across the phase-1 tree instead of taking its
+//   first 5000 prefixes from the first 1-2 subtrees
+//   (practice 716,286 -> 727,974; i002 18->17, i003 19->18, no cube worse).
 // Deterministic: every search is bounded by fixed node counts, never the clock,
 // so two executions write the same bytes. No network, no files outside
 // /bot, /input, /output, /tmp. Node 22, plain JavaScript in a .ts file.
@@ -387,6 +392,15 @@ const USE_PERM = (process.env.MAKEFUN_PERM ?? '1') !== '0';
 const USE_TF = (process.env.MAKEFUN_TF ?? '1') !== '0'; // third phase-1 pruning table (default on)
 const USE_GUIDE = (process.env.MAKEFUN_GUIDE ?? '1') !== '0'; // round 2: steer shallow phase-1 levels by child h1 (verified: 707,897 -> 716,286)
 const GUIDE_DEPTH = envInt('MAKEFUN_GUIDE_DEPTH', 4); // steer only the first levels: cheap (few nodes there), and it decides which subtrees the prefix sample comes from
+// Round 5: stratified prefix sampling. The guided DFS takes its first 5000
+// prefixes from the first 1-2 top-level subtrees (a single first-move subtree
+// holds millions of prefixes at depth 10-12), so the sample is one corner of
+// the tree. A per-subtree quota forces the enumeration to spread: once a
+// subtree rooted at depth QUOTA_DEPTH has yielded QUOTA prefixes, the DFS
+// prunes it and moves to the next subtree. Default on (verified: 716,286 ->
+// 727,974; i002 18->17, i003 19->18, no cube worse). QUOTA_DEPTH=0 disables it.
+const QUOTA_DEPTH = envInt('MAKEFUN_QUOTA_DEPTH', 2);
+const QUOTA = envInt('MAKEFUN_QUOTA', 20);
 let nodes = 0; // nodes spent on the cube being solved
 let axisNodes = 0; // nodes spent on the current axis
 const DEBUG = process.env.MAKEFUN_DEBUG === '1';
@@ -483,6 +497,14 @@ function enumPhase1(tw, fl, sl, D, countCap, onSolution, startCube, nodeCap, see
   }
   let found = 0;
   const path = new Array(D);
+  // Quota bookkeeping (round 5): one counter per subtree rooted at depth
+  // QUOTA_DEPTH, keyed by the first QUOTA_DEPTH moves of the path.
+  const quotaCount = QUOTA_DEPTH > 0 ? new Int32Array(18 ** QUOTA_DEPTH) : null;
+  const quotaKey = () => {
+    let k = 0;
+    for (let i = 0; i < QUOTA_DEPTH; i++) k = k * 18 + path[i];
+    return k;
+  };
   // Stack of states per depth, so the DFS can undo moves by re-applying.
   // With USE_GUIDE the stack also carries the G1 coordinates (cp, eu, em)
   // of the prefix, which the shallow-level guidance reads.
@@ -490,12 +512,17 @@ function enumPhase1(tw, fl, sl, D, countCap, onSolution, startCube, nodeCap, see
   function dfs(d, lastFace) {
     if (found >= countCap) return;
     if (nodes >= NODES_PER_CUBE || axisNodes >= NODES_PER_AXIS || axisNodes >= nodeCap) return;
+    // Round 5: a subtree that already yielded its quota of prefixes is
+    // pruned, so the enumeration spreads to the next subtree instead of
+    // digging deeper into the same corner of the tree.
+    if (quotaCount !== null && d >= QUOTA_DEPTH && quotaCount[quotaKey()] >= QUOTA) return;
     nodes++; axisNodes++;
     const st = stack[d];
     if (d + h1(st.tw, st.fl, st.sl) > D) return;
     if (d === D) {
       if (st.tw === 0 && st.fl === 0 && st.sl === 0) {
         found++;
+        if (quotaCount !== null) quotaCount[quotaKey()]++;
         // Rebuild the cubie state at this node from the start cube + path.
         const c2 = startCube.cp.slice(), o2 = startCube.co.slice();
         const e2 = startCube.ep.slice(), f2 = startCube.eo.slice();
