@@ -381,7 +381,6 @@ const envInt = (name, def) => {
   const v = parseInt(process.env[name] ?? '', 10);
   return Number.isFinite(v) && v > 0 ? v : def;
 };
-const NODES_PER_CUBE = envInt('MAKEFUN_NODES_CUBE', 16000000);
 const NODES_PER_AXIS = envInt('MAKEFUN_NODES_AXIS', 2700000);
 const NODES_PER_DEPTH = envInt('MAKEFUN_NODES_DEPTH', 2700000);
 const NODES_PER_P2_CALL = envInt('MAKEFUN_NODES_P2CALL', 30000);
@@ -401,6 +400,24 @@ const GUIDE_DEPTH = envInt('MAKEFUN_GUIDE_DEPTH', 4); // steer only the first le
 // 727,974; i002 18->17, i003 19->18, no cube worse). QUOTA_DEPTH=0 disables it.
 const QUOTA_DEPTH = envInt('MAKEFUN_QUOTA_DEPTH', 2);
 const QUOTA = envInt('MAKEFUN_QUOTA', 20);
+// Round 10: extra phase-1 depth for the premove / G1-sandwich structure.
+// A single-move premove solution is a two-phase solution whose phase-1
+// prefix is MAX_D+1 long and starts (in the original frame) with a U/D
+// move, so the extra depth is only enumerated for first moves that unmap
+// to U/D, each with its own slice of a dedicated per-view budget.
+// Default ON in best-view-only mode (verified: 727,974 -> 732,209, i004
+// 20 -> 19; +4.3 s wall on the practice set). The quota must stay OFF
+// inside the pass: at depth 13 each depth-2 subtree yields its 20-prefix
+// quota before the target prefix is reached, which prunes the target.
+const USE_D13 = (process.env.MAKEFUN_D13 ?? '1') !== '0';
+const D13_NODES = envInt('MAKEFUN_D13_NODES', 2700000);
+const D13_FIRST = process.env.MAKEFUN_D13_FIRST ?? 'ud'; // 'ud' | 'all'
+const D13_QUOTA = (process.env.MAKEFUN_D13_QUOTA ?? '0') !== '0'; // quota inside the D13 pass
+const D13_VIEWS = process.env.MAKEFUN_D13_VIEWS ?? 'best'; // 'all' | 'best'
+// Total node budget: the main solve can spend at most one axis budget per
+// view (6 views), plus the D13 pass budget (one view in 'best' mode).
+const NODES_PER_CUBE = envInt('MAKEFUN_NODES_CUBE',
+  USE_D13 ? 6 * NODES_PER_AXIS + (D13_VIEWS === 'best' ? D13_NODES : 6 * D13_NODES) : 16000000);
 let nodes = 0; // nodes spent on the cube being solved
 let axisNodes = 0; // nodes spent on the current axis
 const DEBUG = process.env.MAKEFUN_DEBUG === '1';
@@ -482,7 +499,7 @@ function rngNext() {
 // a fixed pseudo-random permutation (seeded by `seed`), so the enumerated
 // prefixes are spread across the tree instead of clustering in the
 // lexicographically-first region. Deterministic for a fixed seed.
-function enumPhase1(tw, fl, sl, D, countCap, onSolution, startCube, nodeCap, seed) {
+function enumPhase1(tw, fl, sl, D, countCap, onSolution, startCube, nodeCap, seed, firstMoves = null, useQuota = true) {
   const orders = [];
   rngState = seed >>> 0;
   for (let d = 0; d <= D; d++) {
@@ -499,7 +516,7 @@ function enumPhase1(tw, fl, sl, D, countCap, onSolution, startCube, nodeCap, see
   const path = new Array(D);
   // Quota bookkeeping (round 5): one counter per subtree rooted at depth
   // QUOTA_DEPTH, keyed by the first QUOTA_DEPTH moves of the path.
-  const quotaCount = QUOTA_DEPTH > 0 ? new Int32Array(18 ** QUOTA_DEPTH) : null;
+  const quotaCount = (QUOTA_DEPTH > 0 && useQuota) ? new Int32Array(18 ** QUOTA_DEPTH) : null;
   const quotaKey = () => {
     let k = 0;
     for (let i = 0; i < QUOTA_DEPTH; i++) k = k * 18 + path[i];
@@ -532,6 +549,9 @@ function enumPhase1(tw, fl, sl, D, countCap, onSolution, startCube, nodeCap, see
       return;
     }
     const order = orders[d];
+    // Round 10: an optional first-move restriction (the D=13 premove pass
+    // only enumerates prefixes starting with one given move).
+    let moveList = (d === 0 && firstMoves !== null) ? firstMoves : order;
     // Shallow-level guidance (round 2): on the first levels, visit the
     // children in order of increasing h1 of the child state (ties: the
     // child's h2, then move index). The closest-to-G1 subtrees are explored
@@ -540,11 +560,10 @@ function enumPhase1(tw, fl, sl, D, countCap, onSolution, startCube, nodeCap, see
     // first levels: few nodes live there, so the extra table lookups are
     // cheap, and the order there decides which subtrees the whole sample
     // comes from.
-    let moveList = order;
     if (USE_GUIDE && d < GUIDE_DEPTH) {
       const scored = [];
-      for (let oi = 0; oi < 18; oi++) {
-        const m = order[oi];
+      for (let oi = 0; oi < moveList.length; oi++) {
+        const m = moveList[oi];
         const face = (m / 3) | 0;
         if (face === lastFace) continue;
         const ncp = CP18[st.cp * 18 + m], neu = EU18[st.eu * 18 + m], nem = EM18[st.em * 18 + m];
@@ -588,34 +607,66 @@ function enumPhase1(tw, fl, sl, D, countCap, onSolution, startCube, nodeCap, see
 // take the shortest phase-2 completion of each, keep the best total.
 // Prefixes reaching a G1 state already tried on this axis are skipped:
 // a state has one set of completions, so re-trying it can only waste nodes.
-function solveAxis(cube, seedBase) {
-  let bestLen = Infinity, bestMoves = null;
-  const tw0 = twistOf(cube.co), fl0 = flipOf(cube.eo), sl0 = sliceOf(cube.ep);
-  const lo = h1(tw0, fl0, sl0);
-  const seen = new Set(); // G1 states already tried on this axis
+function solveAxis(cube, seedBase, udMoves = null) {
+  // State object so the D=13 pass can run later (best-view-only mode).
+  const S = {
+    cube, seedBase, udMoves,
+    tw0: twistOf(cube.co), fl0: flipOf(cube.eo), sl0: sliceOf(cube.ep),
+    bestLen: Infinity, bestMoves: null,
+    seen: new Set(),
+  };
+  const lo = h1(S.tw0, S.fl0, S.sl0);
+  // Shared prefix handler: try the shortest phase-2 completion of a G1
+  // prefix at depth D, keep it if it beats the current best total.
+  const makeOnSolution = (D) => (path, state) => {
+    if (axisNodes >= NODES_PER_AXIS) return;
+    const cap2 = (S.bestLen === Infinity ? 21 : S.bestLen - 1) - D;
+    const cp = cpOf(state.cp), eu = epUOf(state.ep), em = epMOf(state.ep);
+    const key = cp * 967680 + eu * 24 + em;
+    if (S.seen.has(key)) return;
+    S.seen.add(key);
+    if (h2(cp, eu, em) > cap2) { p2Skipped++; return; }
+    const p2 = phase2Search(cp, eu, em, cap2);
+    if (p2 === null) return;
+    const total = D + p2.length;
+    if (total < S.bestLen) {
+      S.bestLen = total;
+      S.bestMoves = path.concat(p2.map((k) => P2[k]));
+      if (DEBUG) console.error(`  improve D=${D} total=${total} nodes=${nodes} axisNodes=${axisNodes}`);
+    }
+  };
+  S.makeOnSolution = makeOnSolution;
   for (let D = lo; D <= MAX_D; D++) {
     if (axisNodes >= NODES_PER_AXIS) break;
     const levelStart = axisNodes;
-    enumPhase1(tw0, fl0, sl0, D, P1_PER_DEPTH, (path, state) => {
-      if (axisNodes >= NODES_PER_AXIS) return;
-      const cap2 = (bestLen === Infinity ? 21 : bestLen - 1) - D;
-      const cp = cpOf(state.cp), eu = epUOf(state.ep), em = epMOf(state.ep);
-      const key = cp * 967680 + eu * 24 + em;
-      if (seen.has(key)) return;
-      seen.add(key);
-      if (h2(cp, eu, em) > cap2) { p2Skipped++; return; }
-      const p2 = phase2Search(cp, eu, em, cap2);
-      if (p2 === null) return;
-      const total = D + p2.length;
-      if (total < bestLen) {
-        bestLen = total;
-        bestMoves = path.concat(p2.map((k) => P2[k]));
-        if (DEBUG) console.error(`  improve D=${D} total=${total} nodes=${nodes} axisNodes=${axisNodes}`);
-      }
-    }, cube, levelStart + NODES_PER_DEPTH, seedBase + D * 7919);
-    if (bestLen <= 15) break; // at or under par on these cubes: good enough
+    enumPhase1(S.tw0, S.fl0, S.sl0, D, P1_PER_DEPTH, makeOnSolution(D), cube, levelStart + NODES_PER_DEPTH, seedBase + D * 7919);
+    if (S.bestLen <= 15) break; // at or under par on these cubes: good enough
   }
-  return bestLen === Infinity ? null : { len: bestLen, moves: bestMoves };
+  // Round 10: the D=13 pass runs inline in 'all' mode; in 'best' mode the
+  // caller runs it later, on the best view only (see solveCube).
+  if (USE_D13 && D13_VIEWS === 'all') d13Pass(S);
+  return S;
+}
+
+// Round 10: one extra phase-1 depth (the premove / G1-sandwich depth).
+// A single-move premove solution is a two-phase solution whose phase-1
+// prefix is MAX_D+1 long and starts (in the original frame) with a U/D
+// move, so the extra depth is only enumerated for first moves that unmap
+// to U/D, each with its own slice of a dedicated per-view budget.
+// Env-gated, default off.
+function d13Pass(S) {
+  if (S.bestLen === Infinity || S.bestLen <= 15) return;
+  const D = MAX_D + 1;
+  const fm = D13_FIRST === 'all' ? null : S.udMoves;
+  const moves = fm !== null ? fm : [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
+  const perMove = Math.max(1, (D13_NODES / moves.length) | 0);
+  axisNodes = 0; // dedicated budget for this pass in this view
+  for (const first of moves) {
+    if (axisNodes >= D13_NODES) break;
+    const got = enumPhase1(S.tw0, S.fl0, S.sl0, D, P1_PER_DEPTH, S.makeOnSolution(D), S.cube, axisNodes + perMove, S.seedBase + D * 7919, [first], D13_QUOTA);
+    if (DEBUG) console.error(`  d13 first=${first} found=${got} axisNodes=${axisNodes} best=${S.bestLen}`);
+    if (S.bestLen <= 15) break;
+  }
 }
 
 // ---------------------------------------------------------------- axis rotation
@@ -736,16 +787,43 @@ function solveCube(facelets) {
     views.push({ cube: v.cube, unmap: v.unmap, invert: false, seed: 0x12345678 + i * 0x9E3779B9 });
     if (USE_INVERSE) views.push({ cube: invertCube(v.cube), unmap: v.unmap, invert: true, seed: 0x87654321 + i * 0x9E3779B9 });
   }
+  const viewStates = [];
   for (let vi = 0; vi < views.length; vi++) {
     const view = views[vi];
     if (nodes >= NODES_PER_CUBE) break;
     axisNodes = 0;
-    const r = solveAxis(view.cube, view.seed);
-    if (r !== null && (best === null || r.len < best.len)) {
-      const seq = view.invert ? invertMoves(r.moves) : r.moves;
-      best = { len: r.len, moves: seq.map(view.unmap) };
-      if (DEBUG) console.error(` view ${vi}${view.invert ? ' inv' : ''} best=${r.len} nodes=${nodes}`);
+    // Round 10: the moves of this frame that unmap to U/D moves of the
+    // original cube (the premove family for the D=13 pass).
+    const udMoves = [];
+    for (let m = 0; m < 18; m++) {
+      const f = (view.unmap(m) / 3) | 0;
+      if (f === 0 || f === 3) udMoves.push(m);
+    }
+    const S = solveAxis(view.cube, view.seed, udMoves);
+    viewStates.push({ S, view });
+    if (S.bestLen !== Infinity && (best === null || S.bestLen < best.len)) {
+      const seq = view.invert ? invertMoves(S.bestMoves) : S.bestMoves;
+      best = { len: S.bestLen, moves: seq.map(view.unmap) };
+      if (DEBUG) console.error(` view ${vi}${view.invert ? ' inv' : ''} best=${S.bestLen} nodes=${nodes}`);
       if (best.len <= 15) break;
+    }
+  }
+  // Round 10, best-view-only D=13: run the extra depth only in the view
+  // that won the direct solve (the premove win sits in that frame).
+  if (USE_D13 && D13_VIEWS === 'best' && best !== null && best.len > 15) {
+    let bi = -1;
+    for (let i = 0; i < viewStates.length; i++) {
+      if (viewStates[i].S.bestLen === best.len) { bi = i; break; }
+    }
+    if (bi >= 0) {
+      const { S, view } = viewStates[bi];
+      const before = S.bestLen;
+      d13Pass(S);
+      if (S.bestLen < before) {
+        const seq = view.invert ? invertMoves(S.bestMoves) : S.bestMoves;
+        best = { len: S.bestLen, moves: seq.map(view.unmap) };
+        if (DEBUG) console.error(` view ${bi} d13 best=${S.bestLen} nodes=${nodes}`);
+      }
     }
   }
   if (DEBUG) console.error(`cube nodes=${nodes} best=${best === null ? '-' : best.len} p2calls=${p2Calls} p2solved=${p2Solved} p2aborted=${p2Aborted} p2null=${p2Null} p2skipped=${p2Skipped}`);
